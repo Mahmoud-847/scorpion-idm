@@ -2342,15 +2342,31 @@ class AddDownloadDialog(QDialog):
         form_grid.addWidget(QLabel("مجلد الحفظ:" if self.is_ar else "Save Folder:"), 1, 0)
         self._custom_save_dir = False
         self._probed_info = None
+        # Set by "Save As": the name the user picked is kept, and the file Windows already confirmed replacing
+        self._name_locked = False
+        self._approved_overwrite = ""
         self.txt_savedir = QLineEdit(self.engine.settings["downloadsRoot"])
         self.txt_savedir.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
         self.txt_savedir.setCursorPosition(0)
         self.txt_savedir.textEdited.connect(lambda _t: setattr(self, "_custom_save_dir", True))
         form_grid.addWidget(self.txt_savedir, 1, 1, 1, 2)
+        dir_btns = QHBoxLayout()
+        dir_btns.setSpacing(6)
         btn_browse = QPushButton("تصفح" if self.is_ar else "Browse")
         btn_browse.setIcon(glyph_icon(ICONS["folder"], c["text"]))
         btn_browse.clicked.connect(self.browse_dir)
-        form_grid.addWidget(btn_browse, 1, 3)
+        dir_btns.addWidget(btn_browse)
+        btn_save_as = QPushButton("حفظ باسم..." if self.is_ar else "Save As...")
+        btn_save_as.setToolTip(
+            "اختر المجلد واسم الملف، أو اختر ملفاً موجوداً لاستبداله"
+            if self.is_ar
+            else "Pick the folder and file name, or pick an existing file to replace it"
+        )
+        btn_save_as.clicked.connect(self.browse_save_as)
+        # Videos and torrents pick their final name and extension while downloading, so only files get Save As
+        btn_save_as.setVisible(not (is_video or is_torrent))
+        dir_btns.addWidget(btn_save_as)
+        form_grid.addLayout(dir_btns, 1, 3)
 
         self.probe_ready.connect(self._on_probe_ready)
         if is_video:
@@ -2409,6 +2425,23 @@ class AddDownloadDialog(QDialog):
         if not self._custom_save_dir and dl_root and (cur_dir == dl_root or os.path.dirname(cur_dir) == dl_root):
             self.txt_savedir.setText(os.path.join(dl_root, cat))
             self.txt_savedir.setCursorPosition(0)
+
+    def browse_save_as(self):
+        name = sanitize_filename(self.txt_filename.text().strip() or "download_file")
+        start_dir = self.txt_savedir.text().strip() or self.engine.settings.get("downloadsRoot") or ""
+        # Windows' own Save As window asks before an existing file is chosen for replacing
+        path, _ = QFileDialog.getSaveFileName(
+            self, "حفظ الملف باسم" if self.is_ar else "Save File As", os.path.join(start_dir, name)
+        )
+        if not path:
+            return
+        path = os.path.normpath(path)
+        self._custom_save_dir = True
+        self._name_locked = True
+        self.txt_savedir.setText(os.path.dirname(path))
+        self.txt_savedir.setCursorPosition(0)
+        self.txt_filename.setText(os.path.basename(path))
+        self._approved_overwrite = os.path.normcase(path) if os.path.isfile(path) else ""
 
     def browse_dir(self):
         d = QFileDialog.getExistingDirectory(self, "Select Save Folder", self.txt_savedir.text())
@@ -2503,7 +2536,8 @@ class AddDownloadDialog(QDialog):
         if payload.get("ok"):
             res = payload["data"]
             self._probed_info = {"forUrl": url, **res}
-            self.txt_filename.setText(res["filename"])
+            if not self._name_locked:
+                self.txt_filename.setText(res["filename"])
             self._set_category(res["category"])
             if not self._custom_save_dir:
                 self.txt_savedir.setText(res["saveDir"])
@@ -2609,6 +2643,12 @@ class AddDownloadDialog(QDialog):
                 "etag": probed.get("etag") or "",
                 "lastModified": probed.get("lastModified") or "",
             })
+        # The user picked this existing file in Save As and Windows asked before replacing it
+        fname = self.result_opts["filename"]
+        if self._approved_overwrite and fname and not is_tor and not self.result_opts["isVideo"]:
+            target = os.path.normcase(os.path.normpath(os.path.join(self.result_opts["saveDir"], sanitize_filename(fname))))
+            if target == self._approved_overwrite and os.path.isfile(target):
+                self.result_opts["overwriteExisting"] = True
         self.accept()
 
 
@@ -4038,14 +4078,29 @@ class ScorpionNativeEngine(BrowserTransferMixin):
         base, ext = os.path.splitext(filename)
         final_name = filename
         idx = 1
+        # The user chose to replace this exact existing file (Save As): keep its name instead of numbering it
+        overwrite_target = ""
+        if opts.get("overwriteExisting") and not is_torrent and not is_video:
+            overwrite_target = os.path.normcase(os.path.join(save_dir, filename))
         # Snapshot under the lock: another thread may add a download while we look
         with self.lock:
             reserved_paths = {os.path.normcase(it.get("filePath") or "") for it in list(self.downloads.values())}
-        while os.path.exists(os.path.join(save_dir, final_name)) or os.path.normcase(os.path.join(save_dir, final_name)) in reserved_paths:
+            # A finished download of the old file only points at it; one still running blocks replacing it
+            active_paths = {os.path.normcase(it.get("filePath") or "") for it in list(self.downloads.values())
+                            if it.get("status") != "completed"}
+
+        def _name_taken(name: str) -> bool:
+            cand = os.path.normcase(os.path.join(save_dir, name))
+            if overwrite_target and cand == overwrite_target:
+                return cand in active_paths
+            return os.path.exists(os.path.join(save_dir, name)) or cand in reserved_paths
+
+        while _name_taken(final_name):
             final_name = f"{base} ({idx}){ext}"
             idx += 1
 
         file_path = os.path.join(save_dir, final_name)
+        replace_path = file_path if overwrite_target and os.path.normcase(file_path) == overwrite_target else ""
         dl_id = str(uuid.uuid4())
         item_temp_dir = self.get_item_temp_dir(dl_id)
         temp_path = os.path.join(item_temp_dir, final_name + ".scorpion_part")
@@ -4065,6 +4120,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             "saveDir": save_dir,
             "customSaveDir": custom_save_dir,
             "filePath": file_path,
+            "overwriteTarget": replace_path,
             "tempFilePath": temp_path,
             "totalSize": total_size,
             "downloadedBytes": 0,
@@ -5214,10 +5270,15 @@ class ScorpionNativeEngine(BrowserTransferMixin):
         base, ext = os.path.splitext(path)
         # Snapshot under the lock: a finishing transfer must never fail because a download was added meanwhile
         with self.lock:
+            own = self.downloads.get(dl_id) or {}
+            # The user chose to replace exactly this file, so the old copy there is not a reason to rename
+            replace_ok = bool(own.get("overwriteTarget")) and (
+                os.path.normcase(own["overwriteTarget"]) == os.path.normcase(path)
+            )
             reserved = {os.path.normcase(it.get("filePath") or "") for it in list(self.downloads.values())
-                        if it.get("id") != dl_id}
+                        if it.get("id") != dl_id and not (replace_ok and it.get("status") == "completed")}
         result, index = path, 1
-        while os.path.exists(result) or os.path.normcase(result) in reserved:
+        while (os.path.exists(result) and not (replace_ok and result == path)) or os.path.normcase(result) in reserved:
             result = f"{base} ({index}){ext}"
             index += 1
         return result
@@ -6556,7 +6617,20 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                 return
             item["phase"] = "saving"
             destination = self._available_media_path(item["filePath"], item["id"])
-            shutil.move(item["tempFilePath"], destination)
+            if item.get("overwriteTarget") and os.path.exists(destination):
+                # Replacing the file the user chose: stage the new copy beside it, then swap it in one step
+                staged = destination + ".scorpion_new"
+                shutil.move(item["tempFilePath"], staged)
+                try:
+                    os.replace(staged, destination)
+                except OSError as err:
+                    shutil.move(staged, item["tempFilePath"])
+                    raise RuntimeError(
+                        "تعذر استبدال الملف القديم، ربما هو مفتوح في برنامج آخر. أغلقه ثم أعد المحاولة."
+                    ) from err
+            else:
+                shutil.move(item["tempFilePath"], destination)
+            item.pop("overwriteTarget", None)
             item["filePath"] = destination
             item["filename"] = os.path.basename(destination)
         except Exception as err:
@@ -10140,6 +10214,9 @@ class ScorpionMainWindow(QMainWindow):
             self.show_download_started(item["id"])
         else:
             dlg = AddDownloadDialog(self.engine, url, is_video and quality != "direct", self.lang, self, is_torrent=is_torrent)
+            # The browser already knows the name; the link check may still replace it with the server's name
+            if filename and not dlg.txt_filename.text().strip():
+                dlg.txt_filename.setText(filename)
             if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_opts:
                 dlg.result_opts.update({
                     "referer": ref_url, "tabUrl": payload.get("tabUrl") or "",
