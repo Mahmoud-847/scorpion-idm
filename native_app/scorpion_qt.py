@@ -2426,9 +2426,21 @@ class AddDownloadDialog(QDialog):
             self.txt_savedir.setText(os.path.join(dl_root, cat))
             self.txt_savedir.setCursorPosition(0)
 
+    def _picker_start_dir(self) -> str:
+        """Where Save As / Browse open: the folder already picked in this window, else the last folder
+        a file was saved to (like IDM), else the folder in the box. Missing folders are skipped so
+        Windows doesn't fall back to its home view."""
+        typed = self.txt_savedir.text().strip()
+        order = [typed] if self._custom_save_dir else []
+        order += [self.engine.settings.get("lastSaveDir") or "", typed, self.engine.settings.get("downloadsRoot") or ""]
+        for folder in order:
+            if folder and os.path.isdir(folder):
+                return folder
+        return ""
+
     def browse_save_as(self):
         name = sanitize_filename(self.txt_filename.text().strip() or "download_file")
-        start_dir = self.txt_savedir.text().strip() or self.engine.settings.get("downloadsRoot") or ""
+        start_dir = self._picker_start_dir()
         # Windows' own Save As window asks before an existing file is chosen for replacing
         path, _ = QFileDialog.getSaveFileName(
             self, "حفظ الملف باسم" if self.is_ar else "Save File As", os.path.join(start_dir, name)
@@ -2444,7 +2456,7 @@ class AddDownloadDialog(QDialog):
         self._approved_overwrite = os.path.normcase(path) if os.path.isfile(path) else ""
 
     def browse_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "Select Save Folder", self.txt_savedir.text())
+        d = QFileDialog.getExistingDirectory(self, "Select Save Folder", self._picker_start_dir())
         if d:
             self._custom_save_dir = True
             self.txt_savedir.setText(os.path.normpath(d))
@@ -2649,6 +2661,11 @@ class AddDownloadDialog(QDialog):
             target = os.path.normcase(os.path.normpath(os.path.join(self.result_opts["saveDir"], sanitize_filename(fname))))
             if target == self._approved_overwrite and os.path.isfile(target):
                 self.result_opts["overwriteExisting"] = True
+        if self._name_locked and fname:
+            self.result_opts["keepFilename"] = True
+        # Remember the folder the user chose, so the next Save As / Browse opens there
+        if self._custom_save_dir and self.result_opts["saveDir"]:
+            self.engine.settings["lastSaveDir"] = os.path.normpath(self.result_opts["saveDir"])
         self.accept()
 
 
@@ -4121,6 +4138,8 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             "customSaveDir": custom_save_dir,
             "filePath": file_path,
             "overwriteTarget": replace_path,
+            # A name picked in Save As stays; the server's suggested name must not replace it
+            "keepFilename": bool(opts.get("keepFilename")) and not is_torrent and not is_video,
             "tempFilePath": temp_path,
             "totalSize": total_size,
             "downloadedBytes": 0,
@@ -4200,7 +4219,12 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             if p_fn and p_fn.lower().endswith(".torrent"):
                 item["isTorrent"] = True
                 p_fn = p_fn[:-8] or "Torrent_Download"
-            if p_fn and p_fn not in ("scorpion_file.bin", "download_file") and int(item.get("downloadedBytes") or 0) == 0:
+            if (
+                p_fn
+                and p_fn not in ("scorpion_file.bin", "download_file")
+                and int(item.get("downloadedBytes") or 0) == 0
+                and not item.get("keepFilename")
+            ):
                 new_cat = p.get("category") or detect_category(p_fn)
                 if not item.get("customSaveDir"):
                     item["category"] = new_cat
@@ -4679,7 +4703,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                                                 req_end = seg["endByte"]
                                     better_name = extract_filename(r.url or item["url"], resp_hdrs)
                                     has_cd_name = "filename" in (resp_hdrs.get("Content-Disposition") or resp_hdrs.get("content-disposition") or "").lower()
-                                    if better_name not in ("scorpion_file.bin", "download_file") and (
+                                    if better_name not in ("scorpion_file.bin", "download_file") and not item.get("keepFilename") and (
                                         not os.path.splitext(item.get("filename") or "")[1] or has_cd_name
                                     ):
                                         with self.lock:
@@ -4724,7 +4748,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                                     if seg["id"] == 1 and req_start == 0:
                                         better_name = extract_filename(r.url or item["url"], resp_hdrs)
                                         has_cd_name = "filename" in (resp_hdrs.get("Content-Disposition") or resp_hdrs.get("content-disposition") or "").lower()
-                                        if better_name not in ("scorpion_file.bin", "download_file") and (
+                                        if better_name not in ("scorpion_file.bin", "download_file") and not item.get("keepFilename") and (
                                             not os.path.splitext(item.get("filename") or "")[1] or has_cd_name
                                         ):
                                             with self.lock:
