@@ -1,20 +1,26 @@
 {
-  "version": "2.1.36",
-  "publishedAt": "2026-12-20",
+  "version": "2.1.37",
+  "publishedAt": "2026-12-31",
   "packageFile": "Scorpion-Update-Payload.zip",
-  "sha256": "f6af280586df0cb7cc72d81843688374180fb572bcfa195b3fa0f9397369c1da",
-  "sourceSha256": "82faf786bd9732ba07c0f88c6d98b2e46c94912694d5fdee3f9d3f5aed19ed15",
-  "extensionSha256": "48d83e7f36c0694db1e9fbe92b28263e733c7e26c04c9ea54ba4d37876879ce5",
+  "sha256": "d144160c4c75e1c6146ad6645b03cdda189fc12e7bdd87d093f6006e4718477a",
+  "sourceSha256": "562423516c303db612cb15592ce6721fb0513ef9b8e5318a964c135548dc4316",
+  "extensionSha256": "05e6a34449e7a8b0bf24902bf7b5aebc2fb2d9f45ae80cba47c212c7a56ea5b8",
   "downloadUrl": "https://github.com/Mahmoud-847/scorpion-idm/raw/main/release/Scorpion-Update-Payload.zip",
-  "title_ar": "فيديوهات يوتيوب تكمّل من مكانها",
-  "title_en": "YouTube videos continue where they stopped",
+  "title_ar": "تحميلات أضمن ورسايل أوضح",
+  "title_en": "Safer downloads and clearer messages",
   "changelog_ar": [
-    "لو يوتيوب رفض رابط الفيديو في نص التحميل، البرنامج يجيب رابط جديد ويكمّل من نفس النقطة بدل ما يبدأ من الأول.",
-    "زر إعادة المحاولة يفضل شغال بعد أي خطأ."
+    "«إيقاف الكل» بقى يوقف التحميلات اللي مستنية دورها كمان.",
+    "لو البرنامج أو الجهاز اتقفل فجأة، التحميل يكمّل من آخر نقطة اتحفظت بدل ما يبدأ من الأول.",
+    "الجدولة على ساعة عدّت النهارده بتبدأ في معادها بكره، مش فورًا.",
+    "الاسم اللي بتكتبه للملف بيفضل زي ما هو، والأسماء الطويلة جدًا بقت تتحمّل عادي.",
+    "رسايل الخطأ بقت أوضح وبتقولك تعمل إيه."
   ],
   "changelog_en": [
-    "If YouTube refuses the video link mid-download, the app gets a new link and continues from the same point instead of starting over.",
-    "The Retry button stays available after any error."
+    "Pause All now also stops downloads waiting in the queue.",
+    "If the app or PC shuts down suddenly, downloads continue from the last saved point instead of starting over.",
+    "A daily schedule set to a time that already passed today starts tomorrow, not right away.",
+    "The file name you type is kept, and very long names now download normally.",
+    "Error messages are clearer and tell you what to do."
   ],
   "tools": {
     "version": "e6ba2ae25e2d",
