@@ -97,6 +97,7 @@ from scorpion_cards import (
     ScorpionTitleBar,
     SidebarDelegate,
     TorrentInlinePanel,
+    apply_schedule,
     apply_win32_window_effects,
 )
 
@@ -297,6 +298,19 @@ def needs_login(err) -> bool:
                                    "rate-limit reached or login", "requires authentication"))
 
 
+def connection_error_reason(err) -> str:
+    """Short reason for a failed connection, without library internals such as HTTPConnectionPool(...)."""
+    if isinstance(err, OSError) and getattr(err, "errno", None) == 28:
+        return "No space left on device"
+    if isinstance(err, requests.exceptions.SSLError):
+        return "SSL certificate_verify_failed" if "certificate" in str(err).lower() else "Secure connection failed"
+    if isinstance(err, requests.exceptions.Timeout):
+        return "The server did not respond in time"
+    if isinstance(err, (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError)):
+        return "Could not reach the server"
+    return str(err)[:45]
+
+
 def localize_error_msg(msg, is_ar: bool) -> str:
     """Translate known user-facing download errors cleanly between Arabic and English."""
     text = str(msg or "").replace("ERROR:", "").strip()
@@ -325,6 +339,33 @@ def localize_error_msg(msg, is_ar: bool) -> str:
             if is_ar
             else "The server denied access to this stream (HTTP 403). Reopen the video page and click download to refresh the link."
         )
+    status = re.fullmatch(r"http (?:error )?(\d{3})\b.*", low)
+    code = int(status.group(1)) if status else 0
+    if code in (404, 410):
+        return (
+            f"الملف مش موجود على الخادم (HTTP {code}). ممكن يكون اتحذف أو الرابط غلط."
+            if is_ar
+            else f"The file is not on the server (HTTP {code}). It may have been removed, or the link is wrong."
+        )
+    if code == 429:
+        return (
+            "الخادم رافض طلبات كتير في وقت قصير (HTTP 429). استنى شوية وأعد المحاولة."
+            if is_ar
+            else "The server is limiting requests (HTTP 429). Wait a little and retry."
+        )
+    if 500 <= code <= 599:
+        return (
+            f"فيه مشكلة في خادم الموقع (HTTP {code}). أعد المحاولة بعد شوية."
+            if is_ar
+            else f"The website's server has a problem (HTTP {code}). Retry later."
+        )
+    if low == "could not reach the server":
+        return "تعذر الوصول للخادم. تأكد من الإنترنت ومن الرابط، وأعد المحاولة." if is_ar else (
+            "Could not reach the server. Check your internet connection and the link, then retry.")
+    if low == "the server did not respond in time":
+        return "الخادم اتأخر في الرد. أعد المحاولة." if is_ar else "The server did not respond in time. Please retry."
+    if "no space left" in low:
+        return "مساحة القرص خلصت. فضّي مساحة وأعد المحاولة." if is_ar else "The disk is full. Free some space and retry."
     if any(k in low for k in ("certificate_verify_failed", "certificate verify failed", "sslerror", "self-signed certificate")):
         return (
             "تعذر التحقق من شهادة الأمان للخادم (SSL/TLS)."
@@ -1272,7 +1313,20 @@ def sanitize_filename(name: str) -> str:
     stem = clean.split(".", 1)[0].strip().upper()
     if stem in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
         clean = "_" + clean
+    # Windows paths stop at 260 characters, and the app's own temp folder needs about half of them
+    if len(clean) > MAX_FILENAME_CHARS:
+        ext = file_extension(clean)
+        clean = clean[: MAX_FILENAME_CHARS - len(ext)].rstrip(". ") + ext
     return clean or "scorpion_download.bin"
+
+
+MAX_FILENAME_CHARS = 110
+
+
+def file_extension(name: str) -> str:
+    """The real extension of a name ("" for endings such as "v1.5" or "Dr. Ahmed lecture")."""
+    ext = os.path.splitext(name or "")[1]
+    return ext if re.fullmatch(r"\.(?!\d+$)[A-Za-z0-9]{1,10}", ext) else ""
 
 
 def _infer_ext_from_meta(url: str, headers: dict) -> str:
@@ -2778,6 +2832,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
         threading.Thread(target=self._speed_loop, daemon=True).start()
         threading.Thread(target=self._start_browser_rpc_bridge, daemon=True).start()
         threading.Thread(target=self._queue_loop, daemon=True).start()
+        threading.Thread(target=self._checkpoint_loop, daemon=True).start()
 
     def cleanup_old_update_files(self):
         """Removes any .old_* renamed binaries left over from a previous in-place update."""
@@ -3737,7 +3792,44 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             except Exception:
                 pass
 
-    def save_state(self):
+    def _checkpoint_loop(self):
+        """Every few seconds, record how far running downloads got: a crash or power cut then costs seconds,
+        not the whole download."""
+        while True:
+            time.sleep(10)
+            try:
+                self.checkpoint_progress()
+            except Exception:
+                pass
+
+    def checkpoint_progress(self):
+        with self.lock:
+            running = [(dl_id, ctrl, self.downloads.get(dl_id)) for dl_id, ctrl in self.controllers.items()]
+        progress = {}
+        for dl_id, ctrl, item in running:
+            if not item or ctrl.get("aborted") or item.get("status") != "downloading":
+                continue
+            files = [ctrl["file"]] if ctrl.get("file") else list(ctrl.get("video_stream_files") or [])
+            if not files:
+                continue
+            # Positions first, then flush: what is recorded is always already on the disk
+            with ctrl["file_lock"]:
+                snap = {"segments": copy.deepcopy(item.get("segments") or [])}
+            for sg in snap["segments"]:
+                if "localCur" in sg:  # video streams advance under their own locks: derive the rest from one number
+                    sg["downloaded"] = sg["localCur"] - sg["localStart"]
+                    sg["currentByte"] = sg["startByte"] + sg["downloaded"]
+            snap["downloadedBytes"] = sum(int(sg.get("downloaded") or 0) for sg in snap["segments"])
+            try:
+                for fh in files:
+                    os.fsync(fh.fileno())
+            except (OSError, ValueError):
+                continue  # finished or paused meanwhile: that path saves its own state
+            progress[dl_id] = snap
+        if progress:
+            self.save_state(progress)
+
+    def save_state(self, progress: dict = None):
         import threading
 
         state_path = getattr(self, "state_file", "")
@@ -3753,6 +3845,9 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                 snapshot = copy.deepcopy(
                     {"settings": dict(self.settings), "downloads": persisted_downloads}
                 )
+            for d in snapshot["downloads"] if progress else ():
+                if d.get("status") == "downloading" and d.get("id") in progress:
+                    d.update(progress[d["id"]])
             os.makedirs(os.path.dirname(state_path), exist_ok=True)
             tmp_path = f"{state_path}.{seq}.{threading.get_ident()}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
@@ -4053,6 +4148,12 @@ class ScorpionNativeEngine(BrowserTransferMixin):
         if is_torrent and filename.lower().endswith(".torrent"):
             filename = filename[:-8] or "Torrent_Download"
         filename = sanitize_filename(filename)
+        # A name typed by the user wins over the name the server suggests; only a missing extension is added
+        name_chosen = bool(opts.get("filename")) and not (
+            opts.get("fromBrowser") or opts.get("browserTransfer") or is_video or is_torrent
+        )
+        if name_chosen and not file_extension(filename):
+            filename = sanitize_filename(filename + file_extension(extract_filename(url, {})))
         if not category:
             category = "Video" if (is_video or is_torrent) else detect_category(filename)
         default_cat_dir = os.path.join(self.settings["downloadsRoot"], category)
@@ -4108,6 +4209,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             "speedLimitKbps": 0,
             "createdAt": int(time.time() * 1000),
             "isVideo": is_video,
+            "nameChosen": name_chosen,
             "fromBrowser": bool(opts.get("fromBrowser") or opts.get("browserTransfer")),
             "browserTransfer": bool(opts.get("browserTransfer")),
             "expectedDuration": finite_duration(opts.get("expectedDuration")),
@@ -4155,6 +4257,14 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             self.save_state()
         return item
 
+    @staticmethod
+    def _name_for_item(item: dict, server_name: str) -> str:
+        """The server's suggested name, unless the user typed one (which only borrows a missing extension)."""
+        own = item.get("filename") or ""
+        if not item.get("nameChosen") or not own:
+            return server_name
+        return own if file_extension(own) else sanitize_filename(own + file_extension(server_name))
+
     def _apply_probe_result_to_item(self, item: dict, p: dict):
         with self.lock:
             item.pop("_needsInitialProbe", None)
@@ -4173,6 +4283,8 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             if p_fn and p_fn.lower().endswith(".torrent"):
                 item["isTorrent"] = True
                 p_fn = p_fn[:-8] or "Torrent_Download"
+            else:
+                p_fn = self._name_for_item(item, p_fn)
             if p_fn and p_fn not in ("scorpion_file.bin", "download_file") and int(item.get("downloadedBytes") or 0) == 0:
                 new_cat = p.get("category") or detect_category(p_fn)
                 if not item.get("customSaveDir"):
@@ -4297,8 +4409,12 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                 threading.Thread(target=self._run_video_worker_with_cookies, args=(item, ctrl), daemon=True).start()
                 return
 
-            os.makedirs(item["saveDir"], exist_ok=True)
-            os.makedirs(os.path.dirname(item["tempFilePath"]), exist_ok=True)
+            try:
+                os.makedirs(item["saveDir"], exist_ok=True)
+                os.makedirs(os.path.dirname(item["tempFilePath"]), exist_ok=True)
+            except OSError:
+                self._fail_file_creation(item)
+                return
             tmp_exists = os.path.exists(item["tempFilePath"])
             had_partial = tmp_exists and int(item.get("downloadedBytes") or 0) > 0
             need_reset = (not item.get("supportsRange", True)) or (not tmp_exists and item.get("downloadedBytes", 0) > 0)
@@ -4312,7 +4428,12 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                 mode = "w+b"
             else:
                 mode = "r+b" if tmp_exists else "w+b"
-            f_obj = open(item["tempFilePath"], mode)
+            try:
+                # Unbuffered: a byte counted as downloaded is never still waiting in memory
+                f_obj = open(item["tempFilePath"], mode, buffering=0)
+            except OSError:
+                self._fail_file_creation(item)
+                return
             ctrl = {
                 "aborted": False,
                 "file": f_obj,
@@ -4338,6 +4459,10 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             self.save_state()
         for seg in segs_to_start:
             threading.Thread(target=self._run_segment_worker, args=(item, seg, ctrl), daemon=True).start()
+
+    def _fail_file_creation(self, item: dict):
+        item.update(status="error", speed=0, errorMsg="تعذر إنشاء ملف التنزيل. تأكد من المساحة الفارغة وصلاحيات المجلد.")
+        self.save_state()
 
     def _global_budget_split(self) -> tuple:
         """Divide globalSpeedLimitKbps cleanly between active torrents (aria2c) and native/video/browser tasks."""
@@ -4663,7 +4788,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                                             if len(item.get("segments") or []) == 1:
                                                 seg["endByte"] = int(cl_disc) - 1
                                                 req_end = seg["endByte"]
-                                    better_name = extract_filename(r.url or item["url"], resp_hdrs)
+                                    better_name = self._name_for_item(item, extract_filename(r.url or item["url"], resp_hdrs))
                                     has_cd_name = "filename" in (resp_hdrs.get("Content-Disposition") or resp_hdrs.get("content-disposition") or "").lower()
                                     if better_name not in ("scorpion_file.bin", "download_file") and (
                                         not os.path.splitext(item.get("filename") or "")[1] or has_cd_name
@@ -4708,7 +4833,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                                         self._abort_all_segments_with_error(item, ctrl, "The server returned the wrong byte range length")
                                         return
                                     if seg["id"] == 1 and req_start == 0:
-                                        better_name = extract_filename(r.url or item["url"], resp_hdrs)
+                                        better_name = self._name_for_item(item, extract_filename(r.url or item["url"], resp_hdrs))
                                         has_cd_name = "filename" in (resp_hdrs.get("Content-Disposition") or resp_hdrs.get("content-disposition") or "").lower()
                                         if better_name not in ("scorpion_file.bin", "download_file") and (
                                             not os.path.splitext(item.get("filename") or "")[1] or has_cd_name
@@ -4776,7 +4901,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                                     attempt = 0
                                     continue
                 except Exception as e:
-                    retry_reason = str(e)[:45]
+                    retry_reason = connection_error_reason(e)
                 finally:
                     if not released:
                         with ctrl["act_lock"]:
@@ -5573,7 +5698,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
                 os.makedirs(os.path.dirname(s_spec["partPath"]), exist_ok=True)
                 with open(s_spec["partPath"], "wb") as f_init:
                     f_init.truncate(s_spec["size"])
-                s_spec["fh"] = open(s_spec["partPath"], "r+b")
+                s_spec["fh"] = open(s_spec["partPath"], "r+b", buffering=0)
                 sz = s_spec["size"]
                 chunk_sz = sz // n_ports
                 for p_i in range(n_ports):
@@ -5742,7 +5867,7 @@ class ScorpionNativeEngine(BrowserTransferMixin):
         if can_resume:
             try:
                 for sp in stream_specs:
-                    sp["fh"] = open(sp["partPath"], "r+b")
+                    sp["fh"] = open(sp["partPath"], "r+b", buffering=0)
             except Exception:
                 can_resume = False
         if can_resume:
@@ -6759,7 +6884,14 @@ class ScorpionNativeEngine(BrowserTransferMixin):
             item["speed"] = 0
             self.save_state()
 
-    def pause_all(self):
+    def pause_all(self, include_queued: bool = False):
+        if include_queued:
+            # Otherwise the queue would fill the freed slots with the next waiting downloads
+            with self.lock:
+                for it in self.downloads.values():
+                    if it.get("status") == "queued":
+                        it["status"] = "paused"
+            self.save_state()
         for k in list(self.controllers.keys()):
             self.pause_download(k)
 
@@ -8046,7 +8178,7 @@ class SettingsDialog(QDialog):
 
         # --- Scheduler ---
         g3 = card(T("الجدولة", "Scheduler"))
-        self.chk_sched = QCheckBox(T("تشغيل تحميلات «لاحقاً» يومياً في الساعة:", "Start “Download later” items daily at:"))
+        self.chk_sched = QCheckBox(T("تشغيل تحميلات «لاحقاً» يومياً في الساعة:\u200f", "Start “Download later” items daily at:"))
         self.chk_sched.setChecked(bool(s.get("schedEnabled", False)))
         g3.addWidget(self.chk_sched, 1, 0, 1, 2)
         self.time_sched = QTimeEdit()
@@ -8098,11 +8230,7 @@ class SettingsDialog(QDialog):
         s["startWithWindows"] = self.chk_startup.isChecked()
         s["associateTorrents"] = self.chk_assoc.isChecked()
         s["onStartShow"] = self.cmb_on_start.currentData() or "card"
-        s["schedEnabled"] = self.chk_sched.isChecked()
-        new_time = self.time_sched.time().toString("HH:mm")
-        if new_time != s.get("schedTime"):
-            s["schedLastFired"] = ""
-        s["schedTime"] = new_time
+        apply_schedule(s, self.chk_sched.isChecked(), self.time_sched.time().toString("HH:mm"))
         self.engine.save_state()
         apply_shell_integration_async(s)
         self.accept()
@@ -8341,7 +8469,7 @@ class UpdateDialog(QDialog):
             return
         self._save_prefs()
         self.btn_check.setEnabled(False)
-        self.btn_check.setText(self.T("جاري الفحص...", "Checking..."))
+        self.btn_check.setText(self.T("جاري الفحص...\u200f", "Checking..."))
 
         def worker():
             res = self.engine.check_for_updates()
@@ -8777,21 +8905,21 @@ def item_status_text(it: dict, is_ar: bool) -> str:
     if st == "scheduled":
         return "مجدول" if is_ar else "Scheduled"
     if m == "merging":
-        return "جاري الدمج..." if is_ar else "Merging..."
+        return "جاري الدمج...\u200f" if is_ar else "Merging..."
     if m == "verifying":
-        return "جاري التحقق..." if is_ar else "Verifying file..."
+        return "جاري التحقق...\u200f" if is_ar else "Verifying file..."
     if m == "saving":
-        return "جاري الحفظ..." if is_ar else "Saving file..."
+        return "جاري الحفظ...\u200f" if is_ar else "Saving file..."
     if it.get("phase") == "selecting":
         return "اختيار الملفات" if is_ar else "Select files"
     if m == "connecting":
         if it.get("isTorrent"):
             return "البحث عن Peers" if is_ar else "Finding peers"
         if it.get("category") == "Music" or it.get("videoQuality") == "audio":
-            return "تجهيز الصوت..." if is_ar else "Preparing audio..."
+            return "تجهيز الصوت...\u200f" if is_ar else "Preparing audio..."
         if it.get("isVideo"):
-            return "تجهيز الفيديو..." if is_ar else "Preparing video..."
-        return "جاري الاتصال..." if is_ar else "Connecting..."
+            return "تجهيز الفيديو...\u200f" if is_ar else "Preparing video..."
+        return "جاري الاتصال...\u200f" if is_ar else "Connecting..."
     return {
         "done": ("مكتمل", "Completed"),
         "error": ("فشل", "Failed"),
@@ -9814,7 +9942,7 @@ class ScorpionMainWindow(QMainWindow):
         self.refresh_all()
 
     def _pause_all_clicked(self):
-        self.engine.pause_all()
+        self.engine.pause_all(include_queued=True)
         self.refresh_all()
 
     def open_queue_scheduler_dialog(self):

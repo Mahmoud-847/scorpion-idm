@@ -624,6 +624,8 @@ class DownloadCardRowDelegate(QStyledItemDelegate):
         sub_avail = max(40.0, info.width() - geo["stats"].width() - 10.0) if (not geo["show_bar"] and meta.get("statsLine")) else info.width()
         sub_rect = QRectF(info.right() - sub_avail, info.top() + 21, sub_avail, 18) if rtl else QRectF(info.left(), info.top() + 21, sub_avail, 18)
         elided_sub = painter.fontMetrics().elidedText(sub_txt, Qt.TextElideMode.ElideRight, int(sub_avail))
+        if re.search(r"[\u0600-\u06FF]", elided_sub):
+            elided_sub = "\u202b" + elided_sub + "\u202c"  # keep a sentence with "(HTTP 404)" in reading order
         painter.drawText(sub_rect, title_align, elided_sub)
 
         # Progress bar + metrics row
@@ -1150,6 +1152,18 @@ class TorrentInlinePanel(QFrame):
         self.selection_applied.emit(self.dl_id, self.selected_indices())
 
 
+def apply_schedule(settings: dict, enabled: bool, hhmm: str, now=None):
+    """Store the daily start time. A time that already passed today first runs tomorrow, not right away."""
+    import time
+
+    if enabled and (hhmm != settings.get("schedTime") or not settings.get("schedEnabled")):
+        now = now or time.localtime()
+        passed = hhmm < time.strftime("%H:%M", now)
+        settings["schedLastFired"] = time.strftime("%Y-%m-%d", now) if passed else ""
+    settings["schedEnabled"] = bool(enabled)
+    settings["schedTime"] = hhmm
+
+
 class QueueSchedulerDialog(QDialog):
     """Queue Management & Daily Scheduler Configuration Dialog."""
 
@@ -1194,7 +1208,7 @@ class QueueSchedulerDialog(QDialog):
         self.spin_limit.setValue(int(engine.settings.get("globalSpeedLimitKbps", 0)))
         gl.addWidget(self.spin_limit, 2, 1)
 
-        self.chk_sched = QCheckBox(self.T("تشغيل التحميلات المجدولة يومياً الساعة:", "Run scheduled downloads daily at:"))
+        self.chk_sched = QCheckBox(self.T("تشغيل التحميلات المجدولة يومياً الساعة:\u200f", "Run scheduled downloads daily at:"))
         self.chk_sched.setChecked(bool(engine.settings.get("schedEnabled", False)))
         gl.addWidget(self.chk_sched, 3, 0, 1, 2)
 
@@ -1282,10 +1296,6 @@ class QueueSchedulerDialog(QDialog):
         s = self.engine.settings
         s["maxConcurrent"] = self.spin_conc.value()
         s["globalSpeedLimitKbps"] = self.spin_limit.value()
-        s["schedEnabled"] = self.chk_sched.isChecked()
-        new_t = self.time_edit.time().toString("HH:mm")
-        if new_t != s.get("schedTime"):
-            s["schedLastFired"] = ""
-        s["schedTime"] = new_t
+        apply_schedule(s, self.chk_sched.isChecked(), self.time_edit.time().toString("HH:mm"))
         self.engine.save_state()
         self.accept()

@@ -56,6 +56,7 @@ class SegmentStealTests(unittest.TestCase):
         payload = os.urandom(4 * MB)
         state = {"served": 0}
         lock = threading.Lock()
+        second_part_connected = threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -77,6 +78,12 @@ class SegmentStealTests(unittest.TestCase):
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("ETag", '"v1"')
                 self.end_headers()
+                # The first part must not finish before the second one is connected: otherwise the refused
+                # connection is the original one, bytes really are missing, and an error is the right result
+                if start:
+                    second_part_connected.set()
+                else:
+                    second_part_connected.wait(10)
                 step = 64 * 1024
                 for i in range(0, len(body), step):
                     self.wfile.write(body[i:i + step])
