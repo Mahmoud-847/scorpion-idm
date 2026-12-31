@@ -698,6 +698,26 @@ def register_native_messaging_hosts(app_data_dir: str = "", write_registry: bool
 
 CHANGELOG_HISTORY = [
     {
+        "version": "2.1.37",
+        "date": "2026-12-31",
+        "title_ar": "تحميلات أضمن ورسايل أوضح",
+        "title_en": "Safer downloads and clearer messages",
+        "ar": [
+            "«إيقاف الكل» بقى يوقف التحميلات اللي مستنية دورها كمان.",
+            "لو البرنامج أو الجهاز اتقفل فجأة، التحميل يكمّل من آخر نقطة اتحفظت بدل ما يبدأ من الأول.",
+            "الجدولة على ساعة عدّت النهارده بتبدأ في معادها بكره، مش فورًا.",
+            "الاسم اللي بتكتبه للملف بيفضل زي ما هو، والأسماء الطويلة جدًا بقت تتحمّل عادي.",
+            "رسايل الخطأ بقت أوضح وبتقولك تعمل إيه.",
+        ],
+        "en": [
+            "Pause All now also stops downloads waiting in the queue.",
+            "If the app or PC shuts down suddenly, downloads continue from the last saved point instead of starting over.",
+            "A daily schedule set to a time that already passed today starts tomorrow, not right away.",
+            "The file name you type is kept, and very long names now download normally.",
+            "Error messages are clearer and tell you what to do.",
+        ],
+    },
+    {
         "version": "2.1.36",
         "date": "2026-12-20",
         "title_ar": "فيديوهات يوتيوب تكمّل من مكانها",
